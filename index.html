@@ -5098,17 +5098,32 @@ const u = getDisplayUser();
       ref: String(Date.now())
     }));
   }
+  // Optional TURN relay servers: set window.SS_TURN_SERVERS = [{ urls: 'turn:...', username: '...', credential: '...' }]
+  if (!Array.isArray(window.SS_TURN_SERVERS)) window.SS_TURN_SERVERS = [];
+  function ensureRoomAudiosBox(){
+    let box = document.getElementById('roomAudios');
+    if (!box){
+      box = document.createElement('div');
+      box.id = 'roomAudios';
+      box.setAttribute('aria-hidden', 'true');
+      box.style.cssText = 'position:fixed;width:0;height:0;overflow:hidden;opacity:0;pointer-events:none;';
+      document.body.appendChild(box);
+    }
+    return box;
+  }
   function createRoomPeerConn(remoteId){
     if (__ssRoom.pcs[remoteId]) return __ssRoom.pcs[remoteId];
-    const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-      ]
-    });
+    const baseIce = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ];
+    const extraTurn = Array.isArray(window.SS_TURN_SERVERS) ? window.SS_TURN_SERVERS : [];
+    const pc = new RTCPeerConnection({ iceServers: baseIce.concat(extraTurn) });
     __ssRoom.pcs[remoteId] = pc;
     if (__ssRoom.stream){
-      __ssRoom.stream.getTracks().forEach(tr => pc.addTrack(tr, __ssRoom.stream));
+      __ssRoom.stream.getTracks().forEach(tr => {
+        try { pc.addTrack(tr, __ssRoom.stream); } catch(_e){}
+      });
     }
     pc.onicecandidate = ev => {
       if (ev.candidate){
@@ -5116,38 +5131,61 @@ const u = getDisplayUser();
       }
     };
     pc.ontrack = ev => {
-setTimeout(() => { const a = document.getElementById('aud_' + remoteId); if (a) recAttachRemote(a.id, a.srcObject); }, 300);
-      const box = document.getElementById('roomAudios');
-      if (!box) return;
+      ensureRoomAudioCtx();
+      const box = ensureRoomAudiosBox();
       let aud = document.getElementById('aud_' + remoteId);
       if (!aud){
         aud = document.createElement('audio');
         aud.id = 'aud_' + remoteId;
         aud.autoplay = true;
         aud.playsInline = true;
+        aud.setAttribute('playsinline', '');
         box.appendChild(aud);
       }
-      aud.srcObject = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
-      aud.play().catch(() => {
-        if (aud.__ssRetryBound) return;
-        aud.__ssRetryBound = true;
-        const retryPlay = () => {
-          aud.__ssRetryBound = false;
-          aud.play().catch(() => {});
-          document.removeEventListener('touchstart', retryPlay);
-          document.removeEventListener('click', retryPlay);
-        };
-        document.addEventListener('touchstart', retryPlay, { once: true });
-        document.addEventListener('click', retryPlay, { once: true });
-      });
+      aud.muted = false;
+      aud.volume = 1;
+      const incoming = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      aud.srcObject = incoming;
+      setTimeout(() => { try { if (aud && aud.srcObject) recAttachRemote(aud.id, aud.srcObject); } catch(_e){} }, 300);
+      const tryPlay = () => {
+        const p = aud.play();
+        if (p && typeof p.catch === 'function'){
+          p.catch(() => {
+            if (aud.__ssRetryBound) return;
+            aud.__ssRetryBound = true;
+            try { showToast(lang === 'ar' ? 'اضغط في أي مكان بالصفحة لتشغيل صوت الجلسة.' : 'Tap anywhere on the page to enable session audio.'); } catch(_e){}
+            const retryPlay = () => {
+              aud.__ssRetryBound = false;
+              ensureRoomAudioCtx();
+              aud.muted = false;
+              aud.play().catch(() => {});
+              document.removeEventListener('touchstart', retryPlay);
+              document.removeEventListener('click', retryPlay);
+            };
+            document.addEventListener('touchstart', retryPlay, { once: true });
+            document.addEventListener('click', retryPlay, { once: true });
+          });
+        }
+      };
+      tryPlay();
     };
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed'){
+      const st = pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed'){
         ensureRoomAudioCtx();
+        pc.__ssIceRetried = false;
+      } else if (st === 'failed'){
+        if (!pc.__ssIceRetried && typeof pc.restartIce === 'function'){
+          pc.__ssIceRetried = true;
+          try { pc.restartIce(); } catch(_e){}
+        }
+        if (!extraTurn.length){
+          try { showToast(lang === 'ar' ? 'تعذّر تمرير الصوت بين الشبكتين. جرّب نفس الشبكة أو أضف خادم TURN في الإعدادات.' : 'Audio blocked between networks. Try the same Wi-Fi or configure a TURN server.'); } catch(_e){}
+        }
       }
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed'){
+      if (pc.connectionState === 'closed'){
         const aud = document.getElementById('aud_' + remoteId);
         if (aud) aud.remove();
       }
@@ -5201,13 +5239,19 @@ const wsUrl = SUPABASE_URL.replace(/^http/, 'ws') + '/realtime/v1/websocket?apik
       __ssRoom.hb = setInterval(() => {
         if (ws.readyState === 1) ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: 'hb' }));
       }, 25000);
-      setTimeout(() => {
+      let announced = false;
+      const announceJoined = () => {
+        if (announced || ws.readyState !== 1) return;
+        announced = true;
         __ssRoom.connected = true;
         __ssRoom.connecting = false;
+        ensureRoomAudioCtx();
         if (typeof window.ssStartRoomTimer === 'function') window.ssStartRoomTimer();
         sendRoomSig(myHello());
         updateLiveRoomUI();
-      }, 350);
+      };
+      __ssRoom.announceJoined = announceJoined;
+      setTimeout(announceJoined, 1400);
     };
 
     const connTimer = setTimeout(() => {
@@ -5235,6 +5279,10 @@ const wsUrl = SUPABASE_URL.replace(/^http/, 'ws') + '/realtime/v1/websocket?apik
     ws.onmessage = async ev => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch(_e) { return; }
+      if (msg.event === 'phx_reply' && msg.ref === '1' && msg.payload && msg.payload.status === 'ok'){
+        if (typeof __ssRoom.announceJoined === 'function') __ssRoom.announceJoined();
+        return;
+      }
       if (msg.event !== 'broadcast' || !msg.payload || !msg.payload.payload) return;
       const sig = msg.payload.payload;
       if (!sig.from || sig.from === __ssRoom.peerId) return;
@@ -5251,20 +5299,33 @@ const isNew = !__ssRoom.peers[sig.from];
         if (__ssRoom.peerId > sig.from){
           const pc = createRoomPeerConn(sig.from);
           if (pc.signalingState === 'stable'){
-            const offer = await pc.createOffer({ offerToReceiveAudio: true });
-            await pc.setLocalDescription(offer);
-            sendRoomSig({ kind: 'offer', from: __ssRoom.peerId, to: sig.from, sdp: offer });
+            try {
+              const offer = await pc.createOffer({ offerToReceiveAudio: true });
+              await pc.setLocalDescription(offer);
+              sendRoomSig({ kind: 'offer', from: __ssRoom.peerId, to: sig.from, sdp: offer });
+            } catch(_oe){}
           }
         }
       } else if (sig.kind === 'offer'){
         const pc = createRoomPeerConn(sig.from);
-        await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
-        const ans = await pc.createAnswer();
-        await pc.setLocalDescription(ans);
-        sendRoomSig({ kind: 'answer', from: __ssRoom.peerId, to: sig.from, sdp: ans });
+        try {
+          if (pc.signalingState !== 'stable'){
+            await Promise.all([
+              pc.setLocalDescription({ type: 'rollback' }).catch(() => {}),
+              pc.setRemoteDescription(new RTCSessionDescription(sig.sdp))
+            ]);
+          } else {
+            await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+          }
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          sendRoomSig({ kind: 'answer', from: __ssRoom.peerId, to: sig.from, sdp: ans });
+        } catch(_ae){}
       } else if (sig.kind === 'answer'){
         const pc = __ssRoom.pcs[sig.from];
-        if (pc) await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+        if (pc && pc.signalingState === 'have-local-offer'){
+          try { await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp)); } catch(_se){}
+        }
       } else if (sig.kind === 'ice'){
         const pc = __ssRoom.pcs[sig.from];
         if (pc && sig.candidate) await pc.addIceCandidate(new RTCIceCandidate(sig.candidate)).catch(() => {});
@@ -16805,20 +16866,20 @@ html[lang="ar"] header#mainNav .nav-links>:nth-child(9){width:68px!important}
 html[lang="ar"] header#mainNav .nav-links>:nth-child(10){width:111px!important}
 html[lang="ar"] header#mainNav .nav-links>:nth-child(11){width:77px!important}
 html[lang="ar"] header#mainNav .nav-links>:nth-child(12){width:104px!important}
-html[lang="en"] header#mainNav .nav-links{direction:ltr;box-sizing:content-box!important;width:680px!important;min-width:680px!important;max-width:680px!important;margin-inline:auto!important;padding:6px 8px!important;display:flex!important;flex-wrap:wrap!important;justify-content:space-between!important;gap:4px 0!important}
+html[lang="en"] header#mainNav .nav-links{direction:ltr;box-sizing:content-box!important;width:607px!important;min-width:607px!important;max-width:607px!important;margin-inline:auto!important;padding:6px 8px!important;display:flex!important;flex-wrap:wrap!important;justify-content:space-between!important;gap:4px 0!important}
 html[lang="en"] header#mainNav .nav-links .nav-br{display:block;flex-basis:100%;height:0;margin:0}
-html[lang="en"] header#mainNav .nav-links a{box-sizing:border-box!important;height:34px!important;padding:0!important;margin:0!important;display:inline-flex!important;align-items:center;justify-content:center;border-radius:9px!important;font:700 14px/1 Cairo,sans-serif!important;white-space:nowrap}
-html[lang="en"] header#mainNav .nav-links>:nth-child(1){width:64px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(2){width:142px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(3){width:66px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(4){width:72px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(5){width:128px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(6){width:130px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(8){width:94px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(9){width:84px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(10){width:130px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(11){width:62px!important}
-html[lang="en"] header#mainNav .nav-links>:nth-child(12){width:142px!important}
+html[lang="en"] header#mainNav .nav-links a{box-sizing:border-box!important;height:34px!important;padding:0!important;margin:0!important;display:inline-flex!important;align-items:center;justify-content:center;border-radius:9px!important;font:700 13px/1 Cairo,sans-serif!important;white-space:nowrap}
+html[lang="en"] header#mainNav .nav-links>:nth-child(1){width:58px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(2){width:132px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(3){width:58px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(4){width:64px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(5){width:118px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(6){width:120px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(8){width:84px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(9){width:74px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(10){width:122px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(11){width:52px!important}
+html[lang="en"] header#mainNav .nav-links>:nth-child(12){width:130px!important}
 }
 .hero-art img{filter:brightness(1.16) saturate(1.15) drop-shadow(0 0 18px rgba(96,180,255,.55)) drop-shadow(0 0 36px rgba(56,189,248,.28))!important}
 
